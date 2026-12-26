@@ -35,6 +35,23 @@ if(IS_HTTP_ENABLED)
     set(CURL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
 
     #
+    # Turn off curl's optional dependencies that are enabled by default and picked up from the
+    # build machine when present (e.g. Homebrew on macOS runners). Only HTTP(S) to devices on the
+    # local network is needed, and linking them would make the shipped binaries depend on
+    # libraries that are not installed on the user's machine.
+    #
+    set(CURL_USE_LIBPSL OFF CACHE BOOL "" FORCE)
+    set(CURL_USE_LIBSSH2 OFF CACHE BOOL "" FORCE)
+    set(CURL_USE_LIBSSH OFF CACHE BOOL "" FORCE)
+    set(USE_LIBIDN2 OFF CACHE BOOL "" FORCE)
+    set(USE_NGHTTP2 OFF CACHE BOOL "" FORCE)
+    set(CURL_BROTLI OFF CACHE BOOL "" FORCE)
+    set(CURL_ZSTD OFF CACHE BOOL "" FORCE)
+    set(CURL_USE_GSSAPI OFF CACHE BOOL "" FORCE)
+    set(CURL_DISABLE_LDAP ON CACHE BOOL "" FORCE)
+    set(CURL_DISABLE_LDAPS ON CACHE BOOL "" FORCE)
+
+    #
     # Pick the platform-native TLS backend, HTTPS support is mandatory for the HTTP communication.
     #
     if(WIN32)
