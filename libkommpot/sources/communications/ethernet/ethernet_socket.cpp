@@ -31,8 +31,13 @@
 #    endif
 
 #    ifdef __APPLE__
+#        include <communications/ethernet/ethernet_arp_parser.h>
 #        include <net/if_dl.h>
+#        include <optional>
+#        include <spawn.h>
 #        include <sys/sysctl.h>
+#        include <sys/wait.h>
+#        include <vector>
 #    endif
 
 #    ifndef SA_SIZE
@@ -43,6 +48,164 @@
                                           : (1 + (((sa)->sin_len - 1) | (sizeof(long) - 1)))))
 #    endif
 
+#endif
+
+#ifdef __APPLE__
+namespace {
+
+    constexpr const char *ARP_TOOL_PATH = "/usr/sbin/arp";
+
+    /**
+     * @brief looks up the MAC address of @p ip_address in the kernel routing table.
+     *
+     * @return std::nullopt if there is no entry or only a placeholder address is reported.
+     */
+    auto read_out_mac_address_via_sysctl(const struct in_addr &ip_address)
+        -> std::optional<ethernet_arp_parser::mac_bytes>
+    {
+        constexpr const uint8_t name_size_bytes = 6;
+
+        int name[name_size_bytes] = {};
+        name[0] = CTL_NET;
+        name[1] = PF_ROUTE;
+        name[2] = 0;
+        name[3] = AF_INET;
+        name[4] = NET_RT_FLAGS;
+        name[5] = RTF_LLINFO;
+
+        size_t buffer_size_bytes = 0;
+        if (sysctl(name, name_size_bytes, NULL, &buffer_size_bytes, NULL, 0) == -1)
+        {
+            SPDLOG_LOGGER_DEBUG(KOMMPOT_LOGGER, "sysctl() failed to get size with error: {}.",
+                ethernet_tools::get_last_error_code_as_string());
+            return std::nullopt;
+        }
+
+        if (buffer_size_bytes == 0)
+        {
+            return std::nullopt;
+        }
+
+        std::vector<char> buffer(buffer_size_bytes);
+        if (sysctl(name, name_size_bytes, buffer.data(), &buffer_size_bytes, NULL, 0) == -1)
+        {
+            SPDLOG_LOGGER_DEBUG(KOMMPOT_LOGGER, "sysctl() failed to get data with error: {}.",
+                ethernet_tools::get_last_error_code_as_string());
+            return std::nullopt;
+        }
+
+        char *next = buffer.data();
+        char *end = buffer.data() + buffer_size_bytes;
+
+        while (next < end)
+        {
+            struct rt_msghdr *rtm = (struct rt_msghdr *)next;
+            if (rtm->rtm_msglen == 0)
+            {
+                break;
+            }
+
+            struct sockaddr_inarp *sin = (struct sockaddr_inarp *)(rtm + 1);
+            struct sockaddr_dl *sdl = (struct sockaddr_dl *)((char *)sin + SA_SIZE(sin));
+
+            if (sin->sin_addr.s_addr == ip_address.s_addr && sdl->sdl_alen >= 6)
+            {
+                ethernet_arp_parser::mac_bytes mac = {};
+                std::memcpy(mac.data(), LLADDR(sdl), mac.size());
+                if (ethernet_arp_parser::is_placeholder_mac(mac))
+                {
+                    return std::nullopt;
+                }
+
+                return mac;
+            }
+
+            next += rtm->rtm_msglen;
+        }
+
+        return std::nullopt;
+    }
+
+    /**
+     * @brief looks up the MAC address of @p ip_address by running "/usr/sbin/arp -n <ip>".
+     *
+     * @attention the tool is started directly via posix_spawn() (no shell) with a fixed path, an
+     * empty environment and @p ip_address being a canonical dotted IPv4 string from inet_ntop().
+     */
+    auto read_out_mac_address_via_arp_tool(const std::string &ip_address)
+        -> std::optional<ethernet_arp_parser::mac_bytes>
+    {
+        int pipe_fds[2] = {-1, -1};
+        if (pipe(pipe_fds) != 0)
+        {
+            SPDLOG_LOGGER_ERROR(KOMMPOT_LOGGER, "pipe() failed with error: {}.",
+                ethernet_tools::get_last_error_code_as_string());
+            return std::nullopt;
+        }
+
+        posix_spawn_file_actions_t file_actions;
+        posix_spawn_file_actions_init(&file_actions);
+        posix_spawn_file_actions_addclose(&file_actions, pipe_fds[0]);
+        posix_spawn_file_actions_adddup2(&file_actions, pipe_fds[1], STDOUT_FILENO);
+        posix_spawn_file_actions_addclose(&file_actions, pipe_fds[1]);
+        posix_spawn_file_actions_addopen(&file_actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+        posix_spawn_file_actions_addopen(&file_actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+        std::string tool_path = ARP_TOOL_PATH;
+        std::string numeric_flag = "-n";
+        std::string ip_argument = ip_address;
+        char *arguments[] = {tool_path.data(), numeric_flag.data(), ip_argument.data(), nullptr};
+        char *environment[] = {nullptr};
+
+        pid_t pid = 0;
+        const int spawn_result =
+            posix_spawn(&pid, ARP_TOOL_PATH, &file_actions, nullptr, arguments, environment);
+        posix_spawn_file_actions_destroy(&file_actions);
+        close(pipe_fds[1]);
+
+        if (spawn_result != 0)
+        {
+            close(pipe_fds[0]);
+            SPDLOG_LOGGER_ERROR(KOMMPOT_LOGGER, "posix_spawn({}) failed with error: {} (code {}).",
+                ARP_TOOL_PATH, ethernet_tools::get_error_code_as_string(spawn_result),
+                spawn_result);
+            return std::nullopt;
+        }
+
+        std::string output;
+        char read_buffer[512];
+        while (true)
+        {
+            const ssize_t bytes_read = read(pipe_fds[0], read_buffer, sizeof(read_buffer));
+            if (bytes_read > 0)
+            {
+                output.append(read_buffer, static_cast<size_t>(bytes_read));
+                continue;
+            }
+
+            if (bytes_read < 0 && errno == EINTR)
+            {
+                continue;
+            }
+
+            break;
+        }
+        close(pipe_fds[0]);
+
+        int status = 0;
+        while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {}
+
+        auto mac = ethernet_arp_parser::parse_bsd_arp_output(output, ip_address);
+        if (!mac.has_value())
+        {
+            SPDLOG_LOGGER_DEBUG(KOMMPOT_LOGGER, "{} reported no resolved entry for {}: '{}'.",
+                ARP_TOOL_PATH, ip_address, output);
+        }
+
+        return mac;
+    }
+
+} // namespace
 #endif
 
 ethernet_socket::ethernet_socket()
@@ -608,65 +771,54 @@ auto ethernet_socket::read_out_mac_address(ethernet_mac_address &mac_address) ->
         return false;
     }
 
-    constexpr const uint8_t name_size_bytes = 6;
-
-    int name[name_size_bytes] = {};
-    name[0] = CTL_NET;
-    name[1] = PF_ROUTE;
-    name[2] = 0;
-    name[3] = AF_INET;
-    name[4] = NET_RT_FLAGS;
-    name[5] = RTF_LLINFO;
-
-    size_t buffer_size_bytes = 0;
-    if (sysctl(name, name_size_bytes, NULL, &buffer_size_bytes, NULL, 0) == -1)
+    /**
+     * @attention normalize the address via inet_ntop() so that only a canonical dotted IPv4 string
+     * is ever passed to the arp tool below.
+     */
+    char ip_address_buffer[INET_ADDRSTRLEN] = {};
+    if (inet_ntop(AF_INET, &ip_address, ip_address_buffer, sizeof(ip_address_buffer)) == nullptr)
     {
         SPDLOG_LOGGER_ERROR(KOMMPOT_LOGGER,
-            "Socket {} / {}: sysctl() failed to get size with error: {}.",
-            static_cast<void *>(this), to_string(),
-            ethernet_tools::get_last_error_code_as_string());
+            "Socket {} / {}: inet_ntop() failed to convert IP address.", static_cast<void *>(this),
+            to_string());
+        return false;
+    }
+    const std::string ip_address_string = ip_address_buffer;
+
+    std::optional<ethernet_arp_parser::mac_bytes> mac_bytes =
+        read_out_mac_address_via_sysctl(ip_address);
+    if (!mac_bytes.has_value())
+    {
+        /**
+         * @attention since macOS 27 the routing table returns no ARP entries (or only the
+         * 02:00:00:00:00:00 placeholder) to third-party processes, even with Local Network access
+         * granted. The platform arp tool still sees real addresses, so fall back to it.
+         */
+        SPDLOG_LOGGER_DEBUG(KOMMPOT_LOGGER,
+            "Socket {} / {}: no MAC address in routing table, falling back to {}.",
+            static_cast<void *>(this), to_string(), ARP_TOOL_PATH);
+        mac_bytes = read_out_mac_address_via_arp_tool(ip_address_string);
+    }
+
+    if (!mac_bytes.has_value())
+    {
+        SPDLOG_LOGGER_ERROR(KOMMPOT_LOGGER, "Socket {} / {}: no resolved ARP entry found for {}.",
+            static_cast<void *>(this), to_string(), ip_address_string);
         return false;
     }
 
-    std::vector<char> buffer(buffer_size_bytes);
-    if (sysctl(name, name_size_bytes, buffer.data(), &buffer_size_bytes, NULL, 0) == -1)
+    auto mac_address_opt =
+        ethernet_address_factory::from_array(mac_bytes->data(), mac_bytes->size());
+    if (!mac_address_opt.has_value())
     {
         SPDLOG_LOGGER_ERROR(KOMMPOT_LOGGER,
-            "Socket {} / {}: sysctl() failed to get data with error: {}.",
-            static_cast<void *>(this), to_string(),
-            ethernet_tools::get_last_error_code_as_string());
+            "Socket {} / {}: failed to convert MAC address from byte array.",
+            static_cast<void *>(this), to_string());
         return false;
     }
 
-    char *next = buffer.data();
-    char *end = buffer.data() + buffer_size_bytes;
+    mac_address = *mac_address_opt;
 
-    while (next < end)
-    {
-        struct rt_msghdr *rtm = (struct rt_msghdr *)next;
-        struct sockaddr_inarp *sin = (struct sockaddr_inarp *)(rtm + 1);
-        struct sockaddr_dl *sdl = (struct sockaddr_dl *)((char *)sin + SA_SIZE(sin));
-
-        if (sin->sin_addr.s_addr == ip_address.s_addr && sdl->sdl_alen)
-        {
-            unsigned char *mac = (unsigned char *)LLADDR(sdl);
-            auto mac_address_opt = ethernet_address_factory::from_array(mac, 6);
-            if (!mac_address_opt.has_value())
-            {
-                SPDLOG_LOGGER_ERROR(KOMMPOT_LOGGER,
-                    "Socket {} / {}: failed to convert MAC address from byte array.",
-                    static_cast<void *>(this), to_string());
-                return false;
-            }
-
-            mac_address = *mac_address_opt;
-
-            return true;
-        }
-
-        next += rtm->rtm_msglen;
-    }
-
-    return false;
+    return true;
 #endif
 }
